@@ -16,6 +16,10 @@ import sys
 import tempfile
 import time
 
+# Console Windows (cp1252) : les « → » et les accents feraient planter print().
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 BRIDGE = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "..", "build", "bridge")
 PORT = 11080
 ECHO = "10.255.0.1"
