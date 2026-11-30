@@ -409,22 +409,73 @@ void brl_tcp_release(int h) {
     memset(s, 0, sizeof *s);
 }
 
-/* Serveur echo (auto-test bout en bout via la boucle locale). */
-static err_t echo_recv(void* arg, struct tcp_pcb* pcb, struct pbuf* p, err_t err) {
-    (void) arg; (void) err;
-    if (!p) { tcp_close(pcb); return ERR_OK; }
-    for (struct pbuf* q = p; q; q = q->next)
-        tcp_write(pcb, q->payload, q->len, TCP_WRITE_FLAG_COPY);
-    tcp_recved(pcb, p->tot_len);
-    pbuf_free(p);
+/* Serveur echo (auto-test bout en bout via la boucle locale).
+ * Respecte la contre-pression : ce qui ne tient pas dans le tampon
+ * d'émission attend (tcp_sent) et n'est acquitté (tcp_recved) qu'une
+ * fois renvoyé — sinon un client qui lit lentement perdrait des données. */
+typedef struct { struct pbuf* q; int eof; } echo_st;
+
+static void echo_end(struct tcp_pcb* pcb, echo_st* e) {
+    tcp_arg(pcb, NULL);
+    tcp_recv(pcb, NULL);
+    tcp_sent(pcb, NULL);
+    tcp_err(pcb, NULL);
+    if (e->q) pbuf_free(e->q);
+    free(e);
+}
+
+static void echo_flush(struct tcp_pcb* pcb, echo_st* e) {
+    while (e->q) {
+        struct pbuf* p = e->q;
+        if (tcp_sndbuf(pcb) < p->len || tcp_sndqueuelen(pcb) >= TCP_SND_QUEUELEN - 4) break;
+        if (p->len && tcp_write(pcb, p->payload, p->len, TCP_WRITE_FLAG_COPY) != ERR_OK) break;
+        if (p->len) tcp_recved(pcb, p->len);
+        e->q = p->next;
+        if (e->q) pbuf_ref(e->q);
+        pbuf_free(p);
+    }
     tcp_output(pcb);
+    if (!e->q && e->eof) {
+        echo_end(pcb, e);
+        if (tcp_close(pcb) != ERR_OK) tcp_abort(pcb);
+    }
+}
+
+static err_t echo_recv(void* arg, struct tcp_pcb* pcb, struct pbuf* p, err_t err) {
+    (void) err;
+    echo_st* e = (echo_st*) arg;
+    if (!e) { if (p) pbuf_free(p); return ERR_OK; }
+    if (!p) e->eof = 1;
+    else if (e->q) pbuf_cat(e->q, p);
+    else e->q = p;
+    echo_flush(pcb, e);
     return ERR_OK;
+}
+
+static err_t echo_sent(void* arg, struct tcp_pcb* pcb, u16_t len) {
+    (void) len;
+    if (arg) echo_flush(pcb, (echo_st*) arg);
+    return ERR_OK;
+}
+
+static void echo_err(void* arg, err_t err) {
+    /* lwIP a déjà libéré le pcb. */
+    (void) err;
+    echo_st* e = (echo_st*) arg;
+    if (!e) return;
+    if (e->q) pbuf_free(e->q);
+    free(e);
 }
 
 static err_t echo_accept(void* arg, struct tcp_pcb* pcb, err_t err) {
     (void) arg;
     if (err != ERR_OK || !pcb) return ERR_VAL;
+    echo_st* e = (echo_st*) calloc(1, sizeof *e);
+    if (!e) { tcp_abort(pcb); return ERR_ABRT; }
+    tcp_arg(pcb, e);
     tcp_recv(pcb, echo_recv);
+    tcp_sent(pcb, echo_sent);
+    tcp_err(pcb, echo_err);
     return ERR_OK;
 }
 

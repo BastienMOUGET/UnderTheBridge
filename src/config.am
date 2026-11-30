@@ -22,7 +22,7 @@ public class BridgeConfig {
 
     public BridgeConfig() {
         this.Interface   = "auto"
-        this.MacMode     = "auto"
+        this.MacMode     = "host"
         this.Mode        = "dhcp"
         this.Ip          = 0
         this.Mask        = 0

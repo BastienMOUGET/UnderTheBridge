@@ -11,15 +11,15 @@
 interface = auto
 
 # MAC utilisée par la pile :
-#   auto  MAC administrée localement dérivée de la carte (défaut) : le
-#         réseau voit un hôte distinct, avec son propre bail DHCP.
-#         Nécessite la promiscuité (activée automatiquement).
-#   host  MAC de la carte : obligatoire en Wi-Fi (un point d'accès
-#         n'accepte qu'une MAC par station). Le bail DHCP reste distinct
-#         grâce à l'identifiant client. Avec mac = auto sur une carte
-#         Wi-Fi, ce mode est choisi automatiquement.
+#   host  (défaut) MAC de la carte : fonctionne en Ethernet comme en
+#         Wi-Fi (un point d'accès n'accepte qu'une MAC par station), sans
+#         promiscuité. Le bail DHCP reste distinct de celui de Windows
+#         grâce à l'identifiant client (dhcp_client_id).
+#   auto  MAC administrée localement dérivée de la carte : le réseau
+#         voit un hôte distinct. Nécessite la promiscuité (activée
+#         automatiquement) ; sur une carte Wi-Fi, host est imposé.
 #   aa:bb:cc:dd:ee:ff  MAC explicite.
-mac = auto
+mac = host
 
 # ── Adressage ───────────────────────────────────────────────────
 mode = dhcp

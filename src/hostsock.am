@@ -212,26 +212,36 @@ public class HostSock {
         }
     }
 
-    // Attend qu'un des descripteurs soit lisible, au plus `ms` ms.
-    public static void Wait(List<int> fds, int ms) {
+    // Attend qu'un descripteur de `fds` soit lisible ou qu'un de `wfds`
+    // soit inscriptible (données en attente vers une application lente),
+    // au plus `ms` ms.
+    public static void Wait(List<int> fds, List<int> wfds, int ms) {
         @c {
             fd_set rs; FD_ZERO(&rs);
+            fd_set ws; FD_ZERO(&ws);
             br_sock_t maxfd = 0;
-            int n = fds ? fds->size : 0;
-            if (n > FD_SETSIZE) n = FD_SETSIZE;
-            for (int i = 0; i < n; i++) {
-                br_sock_t s = (br_sock_t)(intptr_t) fds->data[i];
-                if ((intptr_t) fds->data[i] < 0) continue;
-                FD_SET(s, &rs);
-                if (s > maxfd) maxfd = s;
+            int any = 0;
+            for (int k = 0; k < 2; k++) {
+                AmalgameList* l = k == 0 ? fds : wfds;
+                fd_set* set = k == 0 ? &rs : &ws;
+                int n = l ? l->size : 0;
+                if (n > FD_SETSIZE) n = FD_SETSIZE;
+                for (int i = 0; i < n; i++) {
+                    if ((intptr_t) l->data[i] < 0) continue;
+                    br_sock_t s = (br_sock_t)(intptr_t) l->data[i];
+                    FD_SET(s, set);
+                    if (s > maxfd) maxfd = s;
+                    any = 1;
+                }
             }
             struct timeval tv;
             tv.tv_sec = (long)(ms / 1000);
             tv.tv_usec = (long)((ms % 1000) * 1000);
         #ifdef _WIN32
-            if (rs.fd_count == 0) { Sleep((DWORD) ms); return; }
+            if (!any) { Sleep((DWORD) ms); return; }
         #endif
-            select((int) maxfd + 1, &rs, NULL, NULL, &tv);
+            (void) any;
+            select((int) maxfd + 1, &rs, &ws, NULL, &tv);
         }
     }
 }

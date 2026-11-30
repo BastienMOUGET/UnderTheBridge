@@ -96,7 +96,13 @@ Log "amc"
 $am = @("src\sys.am", "src\bytes.am", "src\link.am", "src\net.am", "src\hostsock.am",
         "src\socks.am", "src\config.am", "vendor\amalgame-service\facade.am", "src\main.am")
 Remove-Item build\bridge.c, build\bridge_res.o -ErrorAction SilentlyContinue
-& $amc --quiet -o "build\bridge" @am
+# amc écrit dans %TEMP% puis on copie : écrit directement sous D:\DEV,
+# son bridge.c sortait tronqué au hasard (lignes manquantes, gcc en échec).
+$amcTmp = Join-Path ([IO.Path]::GetTempPath()) "bridge-amc-$PID"
+New-Item -ItemType Directory -Force $amcTmp | Out-Null
+& $amc --quiet -o (Join-Path $amcTmp "bridge") @am
+if (Test-Path (Join-Path $amcTmp "bridge.c")) { Copy-Item (Join-Path $amcTmp "bridge.c") build\bridge.c -Force }
+Remove-Item -Recurse -Force $amcTmp -ErrorAction SilentlyContinue
 if (-not (Test-Path "build\bridge.c")) { Die "amc n'a pas produit build\bridge.c" }
 
 # -- ressources Windows : version, editeur (MinGW ajoute deja un manifeste) --

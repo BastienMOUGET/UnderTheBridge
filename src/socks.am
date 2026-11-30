@@ -231,18 +231,31 @@ public class SocksServer {
         this.ListenFd = -1
     }
 
-    // Vrai s'il reste du travail immédiat (données en attente d'un côté
-    // ou de l'autre) : la boucle principale ne doit alors pas dormir.
+    // Vrai s'il reste du travail faisable tout de suite, sans attendre de
+    // socket : la boucle principale ne doit alors pas dormir. Des données
+    // bloquées vers une application qui ne lit pas (Out non vide) ne
+    // comptent pas : WriteFds() les fait surveiller par select(), sinon
+    // la boucle tournerait à vide (un cœur à 100 %) tant que l'application
+    // ne lit pas.
     public bool Busy() {
         for i in 0..this.Sessions.Count() {
             let s: SocksSession = this.Sessions.Get(i)
-            if (s.Out.Count() > 0) { return true }
             if (s.State == 5) {
                 if (s.In.Count() > 0 && s.Stream.WriteRoom() > 0) { return true }
-                if (s.Stream.Readable() > 0) { return true }
+                if (s.Out.Count() < 262144 && s.Stream.Readable() > 0) { return true }
             }
         }
         return false
+    }
+
+    // Sockets applicatives qui ont des données en attente d'envoi.
+    public List<int> WriteFds() {
+        let r = new List<int>()
+        for i in 0..this.Sessions.Count() {
+            let s: SocksSession = this.Sessions.Get(i)
+            if (s.Out.Count() > 0 && s.State != 9) { r.Add(s.Fd) }
+        }
+        return r
     }
 
     // Résumé de diagnostic : sessions par état et octets en attente.
@@ -275,16 +288,29 @@ public class SocksServer {
             + stuck
     }
 
-    // Descripteurs à surveiller pour l'attente de la boucle principale.
+    // Descripteurs à surveiller en lecture pour l'attente de la boucle
+    // principale. Seulement ceux que ReadHost lira : une socket en fin de
+    // flux (HostEof) ou en contre-pression reste « lisible » en permanence,
+    // et select() rendrait la main aussitôt (boucle à vide, un cœur à 100 %).
     public List<int> Fds() {
         let r = new List<int>()
         r.Add(this.ListenFd)
         for i in 0..this.Sessions.Count() {
             let s: SocksSession = this.Sessions.Get(i)
-            r.Add(s.Fd)
+            if (s.State != 9 && !s.HostEof && this.ReadBudget(s) > 0) { r.Add(s.Fd) }
             if (s.Udp != null) { r.Add(s.Udp.HostFd) }
         }
         return r
+    }
+
+    // Octets que ReadHost peut lire maintenant (contre-pression).
+    private int ReadBudget(SocksSession s) {
+        var max: int = 65536 - s.In.Count()
+        if (s.State == 5) {
+            let room: int = s.Stream.WriteRoom()
+            if (room < max) { max = room }
+        }
+        return max
     }
 
     public void Poll(int now) {
@@ -347,11 +373,7 @@ public class SocksServer {
     private void ReadHost(SocksSession s) {
         if (s.HostEof || s.State == 9) { return }
         // Contre-pression : en relais, on ne lit que ce que lwIP peut prendre.
-        var max: int = 65536 - s.In.Count()
-        if (s.State == 5) {
-            let room: int = s.Stream.WriteRoom()
-            if (room < max) { max = room }
-        }
+        let max: int = this.ReadBudget(s)
         if (max <= 0) { return }
         let data: List<int> = HostSock.Recv(s.Fd, max)
         let st: int = HostSock.LastStatus()
@@ -572,7 +594,7 @@ public class SocksServer {
             s.NetShutSent = true
         }
         // Réseau → application
-        if (s.Out.Count() < 262144 && st.Readable() > 0) {
+        if (s.Out.Count() < 262144 && st.Readable() > 0) {      // même seuil que Busy()
             let d: List<int> = st.Read(65536)
             s.Out.Append(d)
             s.BytesDown = s.BytesDown + d.Count()

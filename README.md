@@ -14,10 +14,10 @@ Service Windows en Amalgame. Il offre aux applications un **point de montage loc
                                        interface désignée (« Ethernet 2 »)
 ```
 
-**Choix de l'interface** : `interface = auto` (défaut) prend, au démarrage, la carte Ethernet ou Wi-Fi active qui porte la route par défaut. Sous Windows, c'est celle que donne `GetBestInterface` si elle est éligible, sinon celle de plus faible métrique IPv4 ; les adaptateurs TAP, Wintun, WireGuard et Bluetooth sont écartés. Sous Linux, c'est la route `default` de plus faible métrique. Si la carte retenue est en Wi-Fi, `mac = auto` devient `mac = host`. `--list-interfaces` affiche le choix `auto`.
+**Choix de l'interface** : `interface = auto` (défaut) prend, au démarrage, la carte Ethernet ou Wi-Fi active qui porte la route par défaut. Sous Windows, c'est celle que donne `GetBestInterface` si elle est éligible, sinon celle de plus faible métrique IPv4 ; les adaptateurs TAP, Wintun, WireGuard et Bluetooth sont écartés. Sous Linux, c'est la route `default` de plus faible métrique. Si la carte retenue est en Wi-Fi et que `mac = auto` est demandé, c'est `mac = host` qui s'applique. `--list-interfaces` affiche le choix `auto`.
 
 La pile a sa propre identité réseau :
-- **MAC** : par défaut une MAC administrée localement, dérivée de celle de la carte (`mac = auto`). On peut aussi garder celle de la carte (`mac = host`, obligatoire en Wi-Fi).
+- **MAC** : par défaut celle de la carte (`mac = host`), qui fonctionne en Ethernet comme en Wi-Fi sans promiscuité. On peut aussi utiliser une MAC administrée localement, dérivée de celle de la carte (`mac = auto`, avec promiscuité ; impossible en Wi-Fi).
 - **IP** : obtenue par son **propre bail DHCP**, avec détection de conflit RFC 5227. Une IP statique est aussi possible. Avec `mac = host`, la pile envoie l'option DHCP 61 (`dhcp_client_id = auto` → `bridge-<mac>`) pour que le routeur lui attribue un bail distinct de celui de Windows.
 - **DNS** : les serveurs reçus par DHCP. Les noms de domaine des requêtes SOCKS sont donc résolus sur l'interface désignée.
 

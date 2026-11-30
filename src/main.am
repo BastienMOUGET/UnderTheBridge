@@ -363,6 +363,7 @@ public class Program {
                 Log.Info("stats : sessions=" + String.FromInt(socks.Sessions.Count()) + " " + link.Stats())
             }
             let fds: List<int> = socks.Fds()
+            let wfds: List<int> = socks.WriteFds()
             var lfd: int = -1
             if (!linkLost) { lfd = link.Fd() }
             if (lfd >= 0) { fds.Add(lfd) }
@@ -371,7 +372,7 @@ public class Program {
             if (link.Kind == "pcap") { waitMs = 1 }
             if (linkLost) { waitMs = 50 }
             if (socks.Busy()) { waitMs = 0 }
-            HostSock.Wait(fds, waitMs)
+            HostSock.Wait(fds, wfds, waitMs)
         }
 
         // ── Arrêt ──

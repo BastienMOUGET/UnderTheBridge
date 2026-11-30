@@ -108,6 +108,10 @@ namespace Amalgame.Bridge
     typedef void  (*br_close_fn)(void*);
     typedef char* (*br_geterr_fn)(void*);
     typedef int   (*br_setmintocopy_fn)(void*, int);
+    typedef struct { unsigned int bf_len; void* bf_insns; } br_bpf_prog_t;
+    typedef int   (*br_compile_fn)(void*, br_bpf_prog_t*, const char*, int, uint32_t);
+    typedef int   (*br_setfilter_fn)(void*, br_bpf_prog_t*);
+    typedef void  (*br_freecode_fn)(br_bpf_prog_t*);
 
     static HMODULE            br_wpcap = NULL;
     static br_findalldevs_fn  p_findalldevs;
@@ -119,6 +123,9 @@ namespace Amalgame.Bridge
     static br_close_fn        p_close;
     static br_geterr_fn       p_geterr;
     static br_setmintocopy_fn p_setmintocopy;
+    static br_compile_fn      p_compile;
+    static br_setfilter_fn    p_setfilter;
+    static br_freecode_fn     p_freecode;
 
     static int br_pcap_load(void) {
         if (br_wpcap) return 1;
@@ -143,6 +150,9 @@ namespace Amalgame.Bridge
         p_close        = (br_close_fn)        GetProcAddress(br_wpcap, "pcap_close");
         p_geterr       = (br_geterr_fn)       GetProcAddress(br_wpcap, "pcap_geterr");
         p_setmintocopy = (br_setmintocopy_fn) GetProcAddress(br_wpcap, "pcap_setmintocopy");
+        p_compile      = (br_compile_fn)      GetProcAddress(br_wpcap, "pcap_compile");
+        p_setfilter    = (br_setfilter_fn)    GetProcAddress(br_wpcap, "pcap_setfilter");
+        p_freecode     = (br_freecode_fn)     GetProcAddress(br_wpcap, "pcap_freecode");
         if (!p_findalldevs || !p_freealldevs || !p_open_live || !p_setnonblock ||
             !p_next_ex || !p_sendpacket || !p_close || !p_geterr) {
             br_set_err("wpcap.dll incomplet (version de Npcap trop ancienne ?)", NULL);
@@ -150,6 +160,36 @@ namespace Amalgame.Bridge
             return 0;
         }
         return 1;
+    }
+
+    /* Filtre BPF dans le pilote Npcap : seules les trames que br_accept()
+     * peut garder remontent (sur-ensemble de br_accept, qui reste le juge).
+     * Sans lui, tout le trafic de la carte est copié dans le processus
+     * — avec mac = host, chaque paquet reçu par le PC — et la capture
+     * coûte un cœur pendant les gros transferts hors bridge.
+     * 1 si posé, 0 sinon (br_link_err dit pourquoi). */
+    static int br_pcap_set_filter(br_dev_t* d) {
+        if (!d->pcap || !p_compile || !p_setfilter) { br_set_err("pcap_setfilter indisponible", NULL); return 0; }
+        const uint8_t* m = d->our_mac;
+        uint32_t ip = d->our_ip;
+        char ipf[96] = "";
+        if (ip) snprintf(ipf, sizeof ipf, " or dst host %u.%u.%u.%u or dst host 255.255.255.255",
+                         ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255);
+        char expr[320];
+        snprintf(expr, sizeof expr,
+                 "(ether dst %02x:%02x:%02x:%02x:%02x:%02x or ether broadcast)"
+                 " and not ether src %02x:%02x:%02x:%02x:%02x:%02x"
+                 " and (arp or udp dst port 68%s)",
+                 m[0], m[1], m[2], m[3], m[4], m[5], m[0], m[1], m[2], m[3], m[4], m[5], ipf);
+        br_bpf_prog_t prog; memset(&prog, 0, sizeof prog);
+        if (p_compile(d->pcap, &prog, expr, 1, 0xffffffffu) != 0) {
+            br_set_err("pcap_compile : ", p_geterr(d->pcap));
+            return 0;
+        }
+        int rc = p_setfilter(d->pcap, &prog);
+        if (rc != 0) br_set_err("pcap_setfilter : ", p_geterr(d->pcap));
+        if (p_freecode) p_freecode(&prog);
+        return rc == 0;
     }
 
     static void br_wide_to_utf8(const wchar_t* w, char* out, int cap) {
@@ -604,6 +644,17 @@ public class LinkDevice {
             for (int i = 0; i < 6; i++) d->our_mac[i] = (uint8_t)((intptr_t) AmalgameList_get(mac, i) & 0xff);
             d->our_ip = (uint32_t) ip;
             d->filter_on = 1;
+        }
+        // Windows : même tri, mais dans le pilote, avant toute copie.
+        var bpfOk: bool = true
+        @c {
+        #ifdef _WIN32
+            bpfOk = br_pcap_set_filter(&br_devs[h]) != 0;
+        #endif
+        }
+        if (!bpfOk) {
+            Log.Warn("filtre de capture noyau non posé (" + LinkDevice.LastError()
+                + ") : tri en espace utilisateur, plus coûteux en CPU")
         }
     }
 
