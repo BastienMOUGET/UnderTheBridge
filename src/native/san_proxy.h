@@ -23,6 +23,7 @@ typedef struct {
     const char* ca_file;
     const char* audit_path;    /* "" = pas de journal d'audit */
     int         max_body_mb;
+    int         openai;        /* 1 = fournisseur au format OpenAI (llama.cpp, Ollama, Mistral…) */
 } san_config;
 
 int  san_proxy_start(const san_config* c, char* err, int errlen);

@@ -140,6 +140,7 @@ public class BridgeConfig {
         if (key == "sanitizer_ca_file") { z.CaFile = value; return }
         if (key == "sanitizer_audit") { z.Audit = value; return }
         if (key == "sanitizer_max_body_mb") { z.MaxBodyMb = String.ToInt(value); return }
+        if (key == "sanitizer_format") { z.Format = String.ToLower(value); return }
         if (key == "sanitizer_listen") {
             let colon: int = String.LastIndexOf(value, ":")
             if (colon <= 0) {
@@ -193,6 +194,7 @@ public class BridgeConfig {
             if (z.DetectFlags() < 0) { this.Errors.Add("sanitizer_detect : valeurs possibles ip, email, secret ou none") }
             if (z.Rules != "" && !File.Exists(z.Rules)) { this.Errors.Add("sanitizer_rules : fichier introuvable : " + z.Rules) }
             if (z.MaxBodyMb <= 0 || z.MaxBodyMb > 512) { this.Errors.Add("sanitizer_max_body_mb hors de [1, 512]") }
+            if (z.Format != "anthropic" && z.Format != "openai") { this.Errors.Add("sanitizer_format : anthropic ou openai") }
         }
         return this.Errors.Count() == 0
     }

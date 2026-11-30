@@ -32,6 +32,7 @@ public class SanitizerConfig {
     public CaFile:     string
     public Audit:      string     // journal d'audit des correspondances
     public MaxBodyMb:  int
+    public Format:     string     // "anthropic" (défaut) | "openai" (llama.cpp, Ollama, Mistral…)
 
     public SanitizerConfig() {
         this.Enabled    = false
@@ -45,6 +46,7 @@ public class SanitizerConfig {
         this.CaFile     = ""
         this.Audit      = ""
         this.MaxBodyMb  = 64
+        this.Format     = "anthropic"
     }
 
     // -1 si la liste contient un détecteur inconnu.
@@ -83,6 +85,7 @@ public class Sanitizer {
         let ca: string = c.CaFile
         let audit: string = c.Audit
         let maxMb: int = c.MaxBodyMb
+        let openai: bool = String.ToLower(String.Trim(c.Format)) == "openai"
         var ok: bool = false
         var err: string = ""
         @c {
@@ -98,6 +101,7 @@ public class Sanitizer {
             sc.ca_file = ca;
             sc.audit_path = audit;
             sc.max_body_mb = (int) maxMb;
+            sc.openai = openai ? 1 : 0;
             char e[600] = "";
             ok = san_proxy_start(&sc, e, sizeof e) == 0;
             if (!ok) {

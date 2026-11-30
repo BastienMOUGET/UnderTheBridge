@@ -52,3 +52,34 @@ socks_max_sessions = 512
 log_level = info
 # log_file = C:\ProgramData\UnderTheBridge\bridge.log
 service_name = UnderTheBridge
+
+# ── Pseudonymisation des requêtes d'IA (optionnel) ──────────────
+# Point d'accès HTTP local qui remplace les données sensibles avant de
+# les envoyer au fournisseur d'IA, puis restaure les vraies valeurs dans
+# la réponse (JSON et flux SSE). Désactivé par défaut : sans « sanitizer =
+# on », le bridge se comporte exactement comme sans cette section.
+# Branchement côté client : ANTHROPIC_BASE_URL=http://127.0.0.1:8088
+# sanitizer = off
+# sanitizer_listen = 127.0.0.1:8088
+
+# Fournisseur et format :
+#   anthropic (défaut) → api.anthropic.com (passe-plat, format natif)
+#   openai             → traduction Anthropic↔OpenAI pour un moteur local
+#                        (llama.cpp, Ollama) ou Mistral/vLLM/…
+# sanitizer_upstream = https://api.anthropic.com
+# sanitizer_format = anthropic
+#
+# Exemple moteur LOCAL (Ollama / llama.cpp) : rien ne sort du poste.
+# Un hôte 127.0.0.1 / localhost est joint par la boucle locale, pas par lwIP.
+# sanitizer_upstream = http://127.0.0.1:11434
+# sanitizer_format = openai
+
+# Détecteurs (ip, email, secret) ou « none » :
+# sanitizer_detect = ip, email, secret
+# Dictionnaire des termes du client (un par ligne, « terme => substitut ») :
+# sanitizer_rules = C:\ProgramData\UnderTheBridge\rules.txt
+# Mode strict : un secret détecté bloque la requête (403) au lieu de l'envoyer.
+# sanitizer_strict = off
+# sanitizer_tls_verify = on
+# sanitizer_audit = C:\ProgramData\UnderTheBridge\audit.log
+# sanitizer_max_body_mb = 64

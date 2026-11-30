@@ -17,6 +17,8 @@ param(
     [string]$Name     = "UnderTheBridge",
     [int]   $Port     = 8088,
     [string]$Upstream = "https://api.anthropic.com",
+    [ValidateSet("anthropic","openai")]
+    [string]$Format   = "anthropic",
     [string]$Detect   = "ip, email, secret",
     [string]$Rules    = "",
     [switch]$Strict,
@@ -83,6 +85,7 @@ if ($Disable) {
     $text = Set-Key $text "sanitizer"            "on"
     $text = Set-Key $text "sanitizer_listen"     "127.0.0.1:$Port"
     $text = Set-Key $text "sanitizer_upstream"   $Upstream
+    $text = Set-Key $text "sanitizer_format"     $Format
     $text = Set-Key $text "sanitizer_detect"     $Detect
     $text = Set-Key $text "sanitizer_tls_verify" "on"
     $text = Set-Key $text "sanitizer_strict"     ($(if ($Strict) { "on" } else { "off" }))

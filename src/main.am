@@ -40,6 +40,8 @@ public class Program {
         var tlsProbe: string = ""
         var sanRules: string = ""
         var sanStrict: bool = false
+        var sanOpenai: bool = false
+        var sanUpstream: string = ""
         var i: int = 0
         while (i < args.Count()) {
             let a: string = args.Get(i)
@@ -63,6 +65,11 @@ public class Program {
                 i = i + 1
             }
             if (a == "--sanitizer-strict") { sanStrict = true }
+            if (a == "--sanitizer-openai") { sanOpenai = true }
+            if (a == "--sanitizer-upstream" && i + 1 < args.Count()) {
+                sanUpstream = args.Get(i + 1)
+                i = i + 1
+            }
             if (a == "--port" && i + 1 < args.Count()) {
                 portOverride = String.ToInt(args.Get(i + 1))
                 i = i + 1
@@ -113,6 +120,8 @@ public class Program {
         }
         if (sanRules != "") { cfg.Sanitizer.Rules = sanRules }
         if (sanStrict) { cfg.Sanitizer.Strict = true }
+        if (sanOpenai) { cfg.Sanitizer.Format = "openai" }
+        if (sanUpstream != "") { cfg.Sanitizer.Upstream = sanUpstream }
 
         Log.SetLevel(cfg.LogLevel)
         if (cfg.LogFile != "" && !Log.SetFile(cfg.LogFile)) {

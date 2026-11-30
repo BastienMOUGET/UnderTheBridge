@@ -39,6 +39,7 @@ static void sp_nonblock(sp_sock s) { fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_
 #include "san_core.h"
 #include "san_proxy.h"
 #include "san_tls.h"
+#include "san_translate.h"
 
 /* ── Journal (vidé par la façade Amalgame) ───────────── */
 
@@ -100,6 +101,8 @@ static struct {
     char    base[512];      /* préfixe de chemin, sans « / » final */
     char    hosthdr[300];
     int     strict;
+    int     format;         /* 0 = Anthropic (passe-plat), 1 = OpenAI (traduction) */
+    int     local;          /* fournisseur en loopback : joint par socket hôte, pas par lwIP */
     size_t  max_body;
     FILE*   audit;
     int     next_id;
@@ -142,6 +145,9 @@ static int parse_upstream(const char* url, char* err, int errlen) {
     while (bl > 0 && G.base[bl - 1] == '/') G.base[--bl] = 0;
     if ((G.https && G.port == 443) || (!G.https && G.port == 80)) snprintf(G.hosthdr, sizeof G.hosthdr, "%s", G.host);
     else snprintf(G.hosthdr, sizeof G.hosthdr, "%s:%d", G.host, G.port);
+    /* Fournisseur local (llama.cpp / Ollama) : joignable seulement par la
+     * boucle locale de l'hôte, pas par la pile lwIP sur l'interface réseau. */
+    G.local = (strcmp(G.host, "localhost") == 0 || strncmp(G.host, "127.", 4) == 0 || strcmp(G.host, "::1") == 0);
     return 0;
 }
 
@@ -161,6 +167,7 @@ typedef struct {
     char     target[2048];
     int      ctype_json;
     int      dns, tcp;
+    sp_sock  ufd;             /* socket hôte vers un fournisseur local (loopback) */
     san_tls* tls;
     sbuf     upreq;           /* requête en clair pour le fournisseur */
     size_t   upreq_off;
@@ -174,6 +181,8 @@ typedef struct {
     sbuf     resp_head;       /* en-têtes de réponse filtrés */
     char     status_line[128];
     san_sse* ssep;
+    int      openai;          /* traduction de format active pour cette session */
+    san_otr* otr;             /* traducteur de flux OpenAI→Anthropic */
     int64_t  t0, tlast;
     san_stats st;
     size_t   sent_bytes;
@@ -186,6 +195,7 @@ static void up_release(sess* s) {
     if (s->tls) { san_tls_free(s->tls); s->tls = NULL; }
     if (s->tcp >= 0) { brl_tcp_release(s->tcp); s->tcp = -1; }
     if (s->dns >= 0) { brl_dns_free(s->dns); s->dns = -1; }
+    if (s->ufd != SP_BAD) { sp_close(s->ufd); s->ufd = SP_BAD; }
 }
 
 static void sess_free(sess* s) {
@@ -194,9 +204,11 @@ static void sess_free(sess* s) {
     sb_free(&s->in); q_free(&s->out); sb_free(&s->upreq); q_free(&s->net_out);
     sb_free(&s->rx); sb_free(&s->body); sb_free(&s->resp_head);
     if (s->ssep) san_sse_free(s->ssep);
+    if (s->otr) san_otr_free(s->otr);
     memset(s, 0, sizeof *s);
     s->fd = SP_BAD;
     s->tcp = s->dns = -1;
+    s->ufd = SP_BAD;
 }
 
 static const char* err_type(int status) {
@@ -348,9 +360,13 @@ static void on_request_head(sess* s) {
     (void) has_len;
     s->clen = (size_t) clen;
     if (expect100) q_put(&s->out, "HTTP/1.1 100 Continue\r\n\r\n", 25);
-    /* Début de la requête amont ; le corps est ajouté une fois pseudonymisé. */
+    /* Début de la requête amont ; le corps est ajouté une fois pseudonymisé.
+     * En mode OpenAI, le chemin client (/v1/messages) est remplacé par
+     * /v1/chat/completions, quel que soit ce que Claude Code a envoyé. */
+    s->openai = G.format;
+    const char* path = s->openai ? "/v1/chat/completions" : s->target;
     sb_reset(&s->upreq);
-    sb_printf(&s->upreq, "%s %s%s HTTP/1.1\r\nHost: %s\r\n", s->method, G.base, s->target, G.hosthdr);
+    sb_printf(&s->upreq, "%s %s%s HTTP/1.1\r\nHost: %s\r\n", s->method, G.base, path, G.hosthdr);
     sb_put(&s->upreq, fwd.p ? fwd.p : "", fwd.n);
     sb_free(&fwd);
     s->state = S_BODY;
@@ -384,12 +400,26 @@ static void on_request_body(sess* s) {
                      "n'a été envoyé. Retirez le secret du contexte ou désactivez sanitizer_strict.", s->st.secrets);
         return;
     }
+    /* Mode OpenAI : traduire le corps pseudonymisé (Anthropic) en Chat Completions. */
+    sbuf xlated; sb_init(&xlated);
+    const char* bodyp = clean.p ? clean.p : "";
+    size_t bodyn = clean.n;
+    if (s->openai && clean.n > 0) {
+        if (san_tr_request(clean.p, clean.n, &xlated) != 0) {
+            sb_free(&clean); sb_free(&xlated);
+            fail(s, 400, "traduction Anthropic→OpenAI impossible (corps inattendu) : requête bloquée");
+            return;
+        }
+        bodyp = xlated.p ? xlated.p : "";
+        bodyn = xlated.n;
+    }
     if (n > 0 || strcmp(s->method, "POST") == 0 || strcmp(s->method, "PUT") == 0 || strcmp(s->method, "PATCH") == 0)
-        sb_printf(&s->upreq, "Content-Length: %u\r\n", (unsigned) clean.n);
+        sb_printf(&s->upreq, "Content-Length: %u\r\n", (unsigned) bodyn);
     sb_puts(&s->upreq, "Accept-Encoding: identity\r\nConnection: close\r\n\r\n");
-    sb_put(&s->upreq, clean.p ? clean.p : "", clean.n);
-    s->sent_bytes = clean.n;
+    sb_put(&s->upreq, bodyp, bodyn);
+    s->sent_bytes = bodyn;
     sb_free(&clean);
+    sb_free(&xlated);
     sb_free(&s->in);
     plog(0, "[ia#%d] %s %s : %u octets, remplacés : %d terme(s), %d IP, %d e-mail(s), %d secret(s)", s->id, s->method,
          s->target, (unsigned) s->sent_bytes, s->st.terms, s->st.ips, s->st.emails, s->st.secrets);
@@ -397,6 +427,24 @@ static void on_request_body(sess* s) {
 }
 
 static void start_upstream(sess* s) {
+    /* Fournisseur local : connexion directe par la boucle locale de l'hôte. */
+    if (G.local) {
+        sp_sock u = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (u == SP_BAD) { fail(s, 502, "socket() vers le fournisseur local impossible"); return; }
+        sp_nonblock(u);
+        int one = 1;
+        setsockopt(u, IPPROTO_TCP, TCP_NODELAY, (const char*) &one, sizeof one);
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons((unsigned short) G.port);
+        inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+        s->ufd = u;
+        s->tlast = g_now;
+        connect(u, (struct sockaddr*) &sa, sizeof sa);   /* non bloquant : complété plus tard */
+        s->state = S_CONNECT;
+        return;
+    }
     if (brl_ip() == 0) { fail(s, 503, "pas encore d'adresse IP sur l'interface du bridge (DHCP en cours ?)"); return; }
     struct in_addr lit;
     if (inet_pton(AF_INET, G.host, &lit) == 1) {
@@ -425,16 +473,31 @@ static void emit_head(sess* s, int with_len, size_t len) {
 static void finish_response(sess* s) {
     if (s->sse) {
         sbuf t; sb_init(&t);
+        if (s->otr) {                       /* vider le traducteur de flux puis le restaurateur */
+            sbuf anth; sb_init(&anth);
+            san_otr_finish(s->otr, &anth);
+            san_sse_feed(s->ssep, anth.p ? anth.p : "", anth.n, &t);
+            sb_free(&anth);
+        }
         san_sse_finish(s->ssep, &t);
         q_put(&s->out, t.p ? t.p : "", t.n);
         sb_free(&t);
     } else {
         sbuf t; sb_init(&t);
-        if (s->encoded) sb_put(&t, s->body.p ? s->body.p : "", s->body.n);
-        else if (!s->json || san_restore_json(s->body.p ? s->body.p : "", s->body.n, &t) != 0)
-            san_restore_text(s->body.p ? s->body.p : "", s->body.n, &t, 0);
+        sbuf trad; sb_init(&trad);
+        if (s->encoded) {
+            sb_put(&t, s->body.p ? s->body.p : "", s->body.n);
+        } else {
+            const char* aj = s->body.p ? s->body.p : "";
+            size_t ajn = s->body.n;
+            /* Mode OpenAI : réponse Chat Completions → objet message Anthropic. */
+            if (s->openai && san_tr_response(aj, ajn, &trad) == 0) { aj = trad.p; ajn = trad.n; }
+            if (!s->json || san_restore_json(aj, ajn, &t) != 0)
+                san_restore_text(aj, ajn, &t, 0);
+        }
         emit_head(s, 1, t.n);
         q_put(&s->out, t.p ? t.p : "", t.n);
+        sb_free(&trad);
         sb_free(&t);
     }
     int64_t ms = g_now - s->t0;
@@ -448,10 +511,14 @@ static void finish_response(sess* s) {
 static void body_piece(sess* s, const char* p, size_t n) {
     if (n == 0) return;
     if (s->sse) {
+        /* Mode OpenAI : d'abord flux OpenAI → flux Anthropic, puis restauration. */
+        sbuf anth; sb_init(&anth);
+        if (s->otr) san_otr_feed(s->otr, p, n, &anth); else sb_put(&anth, p, n);
         sbuf t; sb_init(&t);
-        san_sse_feed(s->ssep, p, n, &t);
+        san_sse_feed(s->ssep, anth.p ? anth.p : "", anth.n, &t);
         q_put(&s->out, t.p ? t.p : "", t.n);
         sb_free(&t);
+        sb_free(&anth);
     } else {
         sb_put(&s->body, p, n);
     }
@@ -505,6 +572,7 @@ static void resp_process(sess* s) {
         s->nobody = strcmp(s->method, "HEAD") == 0 || s->status == 204 || s->status == 304;
         if (s->sse) {
             s->ssep = san_sse_new();
+            if (s->openai) s->otr = san_otr_new(NULL);   /* flux OpenAI → flux Anthropic */
             emit_head(s, 0, 0);
         }
         if (s->nobody || (!s->chunked && s->resp_clen == 0)) { s->body_done = 1; finish_response(s); return; }
@@ -599,6 +667,43 @@ static void tls_send_request(sess* s) {
         if (w == 0) break;
         s->upreq_off += (size_t) w;
     }
+}
+
+/* Connexion non bloquante terminée ? 1 ok, 0 en cours, -1 échec. */
+static int host_connect_status(sp_sock fd) {
+    fd_set wf, ef;
+    FD_ZERO(&wf); FD_ZERO(&ef);
+    FD_SET(fd, &wf); FD_SET(fd, &ef);
+    struct timeval tv = { 0, 0 };
+    if (select((int) fd + 1, NULL, &wf, &ef, &tv) <= 0) return 0;
+    int err = 0;
+    socklen_t l = sizeof err;
+    getsockopt(fd, SOL_SOCKET, SO_ERROR, (char*) &err, &l);
+    if (FD_ISSET(fd, &ef) || err != 0) return -1;
+    return FD_ISSET(fd, &wf) ? 1 : 0;
+}
+
+/* Transport vers un fournisseur local (HTTP en clair sur la boucle hôte). */
+static void net_step_local(sess* s) {
+    char buf[65536];
+    while (q_len(&s->out) < (8u << 20)) {
+        int n = (int) recv(s->ufd, buf, sizeof buf, 0);
+        if (n > 0) { s->tlast = g_now; sb_put(&s->rx, buf, (size_t) n); continue; }
+        if (n == 0) { s->up_closed = 1; break; }
+        break;                                   /* EWOULDBLOCK ou erreur */
+    }
+    if (s->state == S_EXCHANGE && s->rx.n > 0) resp_process(s);
+    if (s->state != S_EXCHANGE) return;
+    while (q_len(&s->net_out) > 0) {
+        size_t n = q_len(&s->net_out);
+        if (n > 65536) n = 65536;
+        int w = (int) send(s->ufd, q_ptr(&s->net_out), (int) n, 0);
+        if (w <= 0) break;
+        q_consume(&s->net_out, (size_t) w);
+        s->tlast = g_now;
+    }
+    if (s->up_closed && (s->rx.n == 0 || !s->head_done) && q_len(&s->out) < (8u << 20))
+        on_upstream_closed(s, "fin de connexion");
 }
 
 static void net_step(sess* s) {
@@ -703,7 +808,19 @@ static void sess_step(sess* s) {
             fail(s, 504, "résolution DNS de %s échouée sur l'interface du bridge", G.host);
         }
     }
-    if (s->state == S_CONNECT) {
+    if (s->state == S_CONNECT && G.local) {
+        int cs = host_connect_status(s->ufd);
+        if (cs == 1) {
+            s->tlast = g_now;
+            plog(0, "[ia#%d] connecté au fournisseur local %s", s->id, G.hosthdr);
+            q_put(&s->net_out, s->upreq.p, s->upreq.n);
+            s->state = S_EXCHANGE;
+        } else if (cs < 0) {
+            fail(s, 502, "connexion au fournisseur local %s refusée (llama-server / Ollama démarré ?)", G.hosthdr);
+        } else if (g_now - s->tlast > 10000) {
+            fail(s, 504, "connexion au fournisseur local %s expirée", G.hosthdr);
+        }
+    } else if (s->state == S_CONNECT) {
         int st = brl_tcp_state(s->tcp);
         if (st == BRL_TCP_OPEN) {
             s->tlast = g_now;
@@ -723,7 +840,7 @@ static void sess_step(sess* s) {
         }
     }
     if (s->state == S_TLS || s->state == S_EXCHANGE) {
-        net_step(s);
+        if (G.local) net_step_local(s); else net_step(s);
         if ((s->state == S_TLS || s->state == S_EXCHANGE) && g_now - s->tlast > 600000)
             fail(s, 504, "aucune donnée du fournisseur depuis 10 minutes");
     }
@@ -747,6 +864,7 @@ int san_proxy_start(const san_config* c, char* err, int errlen) {
     for (int i = 0; i < SP_MAX; i++) { memset(&g_s[i], 0, sizeof g_s[i]); g_s[i].fd = SP_BAD; g_s[i].tcp = g_s[i].dns = -1; }
     if (parse_upstream(c->upstream, err, errlen) != 0) return -1;
     G.strict = c->strict;
+    G.format = c->openai;
     G.max_body = (size_t) (c->max_body_mb > 0 ? c->max_body_mb : 64) << 20;
     G.next_id = 1;
     san_core_init(c->detect);
@@ -792,8 +910,10 @@ int san_proxy_start(const san_config* c, char* err, int errlen) {
         if (c->detect & SAN_DET_SECRET) strcat(detbuf, "secret");
         det = detbuf[0] ? detbuf : "aucun";
     }
-    plog(1, "pseudonymisation IA en écoute sur %s:%d → %s://%s%s (%d terme(s) au dictionnaire ; détecteurs : %s%s)",
-         c->listen_host, c->listen_port, G.https ? "https" : "http", G.hosthdr, G.base, san_core_term_count(), det,
+    plog(1, "pseudonymisation IA en écoute sur %s:%d → %s://%s%s [%s] (%d terme(s) au dictionnaire ; détecteurs : %s%s)",
+         c->listen_host, c->listen_port, G.https ? "https" : "http", G.hosthdr, G.base,
+         G.format ? (G.local ? "format OpenAI local, traduction active" : "format OpenAI, traduction active")
+                  : (G.local ? "format Anthropic, fournisseur local" : "format Anthropic"), san_core_term_count(), det,
          G.strict ? " ; mode strict" : "");
     if (G.https && !c->tls_verify) plog(2, "pseudonymisation IA : vérification des certificats TLS DÉSACTIVÉE");
     return 0;
@@ -817,6 +937,7 @@ void san_proxy_poll(int64_t now_ms) {
         s->id = G.next_id++;
         s->fd = c;
         s->tcp = s->dns = -1;
+    s->ufd = SP_BAD;
         s->t0 = s->tlast = now_ms;
         snprintf(s->method, sizeof s->method, "?");
         s->state = S_HEAD;
@@ -853,17 +974,27 @@ int san_proxy_fds(int64_t* out, int max) {
     out[n++] = (int64_t) G.lfd;
     /* Pas les sessions qui ne lisent plus le client (S_FLUSH) : une socket
      * en fin de flux resterait lisible et select() ne dormirait jamais. */
-    for (int i = 0; i < SP_MAX && n < max; i++)
-        if (g_s[i].used && g_s[i].fd != SP_BAD && g_s[i].state < S_FLUSH) out[n++] = (int64_t) g_s[i].fd;
+    for (int i = 0; i < SP_MAX && n < max; i++) {
+        sess* s = &g_s[i];
+        if (!s->used) continue;
+        if (s->fd != SP_BAD && s->state < S_FLUSH) out[n++] = (int64_t) s->fd;
+        /* Fournisseur local : réveiller la boucle quand il a des octets à lire. */
+        if (n < max && s->ufd != SP_BAD && s->state == S_EXCHANGE) out[n++] = (int64_t) s->ufd;
+    }
     return n;
 }
 
-/* Clients qui ont une réponse en attente d'envoi. */
+/* Sockets à surveiller en écriture : réponse client en attente, ou connexion
+ * locale en cours d'établissement / avec requête à pousser. */
 int san_proxy_wfds(int64_t* out, int max) {
     if (!G.started) return 0;
     int n = 0;
-    for (int i = 0; i < SP_MAX && n < max; i++)
-        if (g_s[i].used && g_s[i].fd != SP_BAD && q_len(&g_s[i].out) > 0) out[n++] = (int64_t) g_s[i].fd;
+    for (int i = 0; i < SP_MAX && n < max; i++) {
+        sess* s = &g_s[i];
+        if (!s->used) continue;
+        if (s->fd != SP_BAD && q_len(&s->out) > 0) out[n++] = (int64_t) s->fd;
+        if (n < max && s->ufd != SP_BAD && (s->state == S_CONNECT || q_len(&s->net_out) > 0)) out[n++] = (int64_t) s->ufd;
+    }
     return n;
 }
 

@@ -58,8 +58,60 @@ static size_t utf8_piece(const char* s, size_t avail, size_t want) {
     return k;
 }
 
+/* Dernière valeur de "content":"…" du corps (le message user, en OpenAI). */
+static void last_content(const char* body, size_t bl, sbuf* out) {
+    const char* key = "\"content\":\"";
+    size_t kl = strlen(key);
+    const char* best = NULL;
+    for (size_t i = 0; i + kl <= bl; i++) if (memcmp(body + i, key, kl) == 0) best = body + i + kl;
+    if (!best) return;
+    const char* e = best;
+    const char* end = body + bl;
+    while (e < end && *e != '"') { if (*e == '\\' && e + 1 < end) e++; e++; }
+    json_unescape_into(out, best, (size_t) (e - best));
+}
+
 static void build_response(mock_conn* m, const char* path, const char* head, size_t hl, const char* body, size_t bl) {
     sbuf b; sb_init(&b);
+    /* Faux fournisseur OpenAI : /v1/chat/completions, renvoie le message user. */
+    if (strncmp(path, "/v1/chat/completions", 20) == 0) {
+        sbuf echo; sb_init(&echo);
+        last_content(body, bl, &echo);
+        int stream = 0;
+        for (size_t i = 0; i + 13 <= bl; i++) if (memcmp(body + i, "\"stream\":true", 13) == 0) { stream = 1; break; }
+        if (!stream) {
+            sb_puts(&b, "{\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion\",\"model\":\"mock-openai\",\"choices\":[{\"index\":0,"
+                        "\"message\":{\"role\":\"assistant\",\"content\":\"");
+            json_escape_into(&b, echo.p ? echo.p : "", echo.n);
+            sb_puts(&b, "\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}");
+            sb_printf(&m->resp, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %u\r\n\r\n", (unsigned) b.n);
+            sb_put(&m->resp, b.p, b.n);
+        } else {
+            /* Flux OpenAI : rôle, puis le contenu en fragments de 4 octets, puis finish + [DONE]. */
+            sb_puts(&b, "data: {\"id\":\"chatcmpl-mock\",\"model\":\"mock-openai\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n");
+            const char* e = echo.p ? echo.p : "";
+            size_t en = echo.n;
+            for (size_t i = 0, k; i < en; i += k) {
+                k = utf8_piece(e + i, en - i, 4);
+                sb_puts(&b, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"");
+                json_escape_into(&b, e + i, k);
+                sb_puts(&b, "\"}}]}\n\n");
+            }
+            sb_puts(&b, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"completion_tokens\":7}}\n\n");
+            sb_puts(&b, "data: [DONE]\n\n");
+            sb_puts(&m->resp, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
+            for (size_t i = 0; i < b.n; i += 91) {
+                size_t k = b.n - i < 91 ? b.n - i : 91;
+                sb_printf(&m->resp, "%x\r\n", (unsigned) k);
+                sb_put(&m->resp, b.p + i, k);
+                sb_puts(&m->resp, "\r\n");
+            }
+            sb_puts(&m->resp, "0\r\n\r\n");
+        }
+        sb_free(&echo);
+        sb_free(&b);
+        return;
+    }
     if (strncmp(path, "/mock/echo-b64", 14) == 0 || strncmp(path, "/mock/headers", 13) == 0) {
         if (path[6] == 'h') b64(&b, head, hl); else b64(&b, body, bl);
         sb_printf(&m->resp, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %u\r\n\r\n", (unsigned) b.n);
