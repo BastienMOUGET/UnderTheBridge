@@ -71,8 +71,10 @@ New-Item -ItemType Directory -Force $obj | Out-Null
 # -- lwIP + glue C (incremental) --
 $lw = "vendor\lwip\src"
 $srcs = @(Get-ChildItem "$lw\core\*.c") + @(Get-ChildItem "$lw\core\ipv4\*.c") +
-        @(Get-Item "$lw\netif\ethernet.c") + @(Get-Item "src\native\bridge_lwip.c")
-$opts = Get-Item "src\native\lwipopts.h"
+        @(Get-Item "$lw\netif\ethernet.c") + @(Get-Item "src\native\bridge_lwip.c") +
+        @(Get-ChildItem "src\native\san_*.c")
+# Un en-tete modifie (lwipopts.h, san_*.h...) rend tous les objets perimes.
+$opts = Get-ChildItem "src\native\*.h" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 [string[]]$objs = @()
 Log "lwIP ($($srcs.Count) fichiers)"
 foreach ($f in $srcs) {
@@ -94,7 +96,7 @@ foreach ($f in $srcs) {
 #    facade.am before main.am: ServiceEvent fields used there) --
 Log "amc"
 $am = @("src\sys.am", "src\bytes.am", "src\link.am", "src\net.am", "src\hostsock.am",
-        "src\socks.am", "src\config.am", "vendor\amalgame-service\facade.am", "src\main.am")
+        "src\socks.am", "src\sanitizer.am", "src\config.am", "vendor\amalgame-service\facade.am", "src\main.am")
 Remove-Item build\bridge.c, build\bridge_res.o -ErrorAction SilentlyContinue
 # amc écrit dans %TEMP% puis on copie : écrit directement sous D:\DEV,
 # son bridge.c sortait tronqué au hasard (lignes manquantes, gcc en échec).
@@ -155,7 +157,8 @@ END
 Log "gcc (edition de liens)"
 [string[]]$linkArgs = $opt + @("-pthread", "-w", "-Isrc\native", "-I$lw\include", "-I$runtime",
                                "build\bridge.c") + [string[]]$objs + [string[]]$resObj + @([string]$libamalgame,
-                               "-lgc", "-lm", "-lws2_32", "-liphlpapi", "-ladvapi32", "-o", "build\bridge.exe")
+                               "-lgc", "-lm", "-lssl", "-lcrypto", "-lcrypt32", "-lws2_32", "-liphlpapi",
+                               "-ladvapi32", "-o", "build\bridge.exe")
 RunGcc $linkArgs "edition de liens"
 if (-not (Test-Path "build\bridge.exe")) { Die "build\bridge.exe absent apres gcc" }
 

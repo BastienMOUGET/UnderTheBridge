@@ -33,12 +33,12 @@ SVC="${AMALGAME_SERVICE:-vendor/amalgame-service}"
 if [ "$TARGET" = windows ]; then
     CC="${CC:-x86_64-w64-mingw32-gcc}"
     OUT=build/bridge.exe
-    LIBS="-lgc -lws2_32 -liphlpapi -ladvapi32"
+    LIBS="-lgc -lssl -lcrypto -lcrypt32 -lws2_32 -liphlpapi -ladvapi32"
     LIBAMALGAME="${LIBAMALGAME_WIN:-}"   # libamalgame.a compilée pour MinGW, si nécessaire
 else
     CC="${CC:-gcc}"
     OUT=build/bridge
-    LIBS="-lgc -lm -lpthread -ldl"
+    LIBS="-lgc -lm -lssl -lcrypto -lpthread -ldl"
     LIBAMALGAME="$AMC_HOME/share/amalgame/lib/libamalgame.a"
 fi
 
@@ -48,18 +48,19 @@ LW=vendor/lwip/src
 CFLAGS_LW="$OPT -Wall -Wno-address -Isrc/native -I$LW/include"
 
 # ── lwIP + glue ───────────────────────────────────────
-LWIP_SRCS="$(ls $LW/core/*.c $LW/core/ipv4/*.c) $LW/netif/ethernet.c src/native/bridge_lwip.c"
+LWIP_SRCS="$(ls $LW/core/*.c $LW/core/ipv4/*.c) $LW/netif/ethernet.c src/native/bridge_lwip.c $(ls src/native/san_*.c)"
+NEWEST_H="$(ls -t src/native/*.h | head -1)"
 OBJS=""
 for f in $LWIP_SRCS; do
     o="$OBJ/$(basename "$f" .c).o"
-    if [ ! -f "$o" ] || [ "$f" -nt "$o" ] || [ src/native/lwipopts.h -nt "$o" ]; then
+    if [ ! -f "$o" ] || [ "$f" -nt "$o" ] || [ "$NEWEST_H" -nt "$o" ]; then
         $CC $CFLAGS_LW -c "$f" -o "$o"
     fi
     OBJS="$OBJS $o"
 done
 
 # ── Sources Amalgame (sys.am en premier : ordre des #include Windows) ──
-AM_SRCS="src/sys.am src/bytes.am src/link.am src/net.am src/hostsock.am src/socks.am src/config.am $SVC/facade.am src/main.am"
+AM_SRCS="src/sys.am src/bytes.am src/link.am src/net.am src/hostsock.am src/socks.am src/sanitizer.am src/config.am $SVC/facade.am src/main.am"
 "$AMC" --quiet -o build/bridge $AM_SRCS
 
 # ── Édition de liens ──────────────────────────────────

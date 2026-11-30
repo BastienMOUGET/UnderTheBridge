@@ -37,6 +37,9 @@ public class Program {
         var checkOnly: bool = false
         var portOverride: int = 0
         var ifaceOverride: string = ""
+        var tlsProbe: string = ""
+        var sanRules: string = ""
+        var sanStrict: bool = false
         var i: int = 0
         while (i < args.Count()) {
             let a: string = args.Get(i)
@@ -51,6 +54,15 @@ public class Program {
                 ifaceOverride = args.Get(i + 1)
                 i = i + 1
             }
+            if (a == "--tls-probe" && i + 1 < args.Count()) {
+                tlsProbe = args.Get(i + 1)
+                i = i + 1
+            }
+            if (a == "--sanitizer-rules" && i + 1 < args.Count()) {
+                sanRules = args.Get(i + 1)
+                i = i + 1
+            }
+            if (a == "--sanitizer-strict") { sanStrict = true }
             if (a == "--port" && i + 1 < args.Count()) {
                 portOverride = String.ToInt(args.Get(i + 1))
                 i = i + 1
@@ -60,6 +72,12 @@ public class Program {
                 return 0
             }
             i = i + 1
+        }
+
+        if (tlsProbe != "") {
+            // Sockets de Windows (pas lwIP) : on voit ce que voit le reste du poste.
+            Console.WriteLine(Sanitizer.Probe(tlsProbe))
+            return 0
         }
 
         if (listOnly) {
@@ -87,6 +105,14 @@ public class Program {
         }
         if (ifaceOverride != "") { cfg.Interface = ifaceOverride }
         if (portOverride > 0) { cfg.Socks.ListenPort = portOverride }
+        if (selftest) {
+            // Pseudonymisation sur le port SOCKS + 1, vers le faux fournisseur lwIP.
+            cfg.Sanitizer.Enabled = true
+            cfg.Sanitizer.ListenPort = cfg.Socks.ListenPort + 1
+            cfg.Sanitizer.Upstream = "http://10.255.0.1:8080"
+        }
+        if (sanRules != "") { cfg.Sanitizer.Rules = sanRules }
+        if (sanStrict) { cfg.Sanitizer.Strict = true }
 
         Log.SetLevel(cfg.LogLevel)
         if (cfg.LogFile != "" && !Log.SetFile(cfg.LogFile)) {
@@ -109,7 +135,8 @@ public class Program {
         Console.WriteLine("  bridge [--config <fichier>] [--interface <nom>|auto] [--port <socks>]")
         Console.WriteLine("  bridge --list-interfaces")
         Console.WriteLine("  bridge --check-config [--config <fichier>]")
-        Console.WriteLine("  bridge --selftest [--port <socks>]")
+        Console.WriteLine("  bridge --selftest [--port <socks>] [--sanitizer-rules <fichier>] [--sanitizer-strict]")
+        Console.WriteLine("  bridge --tls-probe <hôte>          test HTTPS par le réseau de Windows (hors bridge)")
     }
 
     // Choisit (auto) puis ouvre l'interface ; null si indisponible
@@ -215,12 +242,18 @@ public class Program {
         if (!Program.StartAddressing(cfg, mac, link)) { return 1 }
         if (selftest) {
             Net.ListenEcho(7)
-            Log.Info("auto-test : echo TCP sur 10.255.0.1:7 (port 9 fermé → refus attendu)")
+            Sanitizer.StartMock(8080)
+            Log.Info("auto-test : echo TCP sur 10.255.0.1:7 (port 9 fermé → refus attendu), faux fournisseur d'IA sur :8080")
         }
 
         // ── Point de montage ──
         let socks = new SocksServer(cfg.Socks)
         if (!socks.Start()) { return 1 }
+        let sanOn: bool = cfg.Sanitizer.Enabled
+        if (sanOn && !Sanitizer.Start(cfg.Sanitizer)) {
+            socks.Stop()
+            return 1
+        }
 
         // ── Surveillance réseau ──
         // Toutes les 5 s, sans trafic : état de la carte côté système,
@@ -348,6 +381,7 @@ public class Program {
             }
 
             socks.Poll(now)
+            if (sanOn) { Sanitizer.Poll(now) }
             loops = loops + 1
             if (ip == 0 && !linkLost && cfg.Mode == "dhcp" && now - lastDhcpLog >= 10000) {
                 Log.Info("DHCP : pas encore d'adresse — état " + Net.DhcpState())
@@ -360,10 +394,14 @@ public class Program {
             }
             if (now - lastStats >= 300000) {
                 lastStats = now
-                Log.Info("stats : sessions=" + String.FromInt(socks.Sessions.Count()) + " " + link.Stats())
+                var sanStats: string = ""
+                if (sanOn) { sanStats = " ia=" + String.FromInt(Sanitizer.Sessions()) }
+                Log.Info("stats : sessions=" + String.FromInt(socks.Sessions.Count()) + sanStats + " " + link.Stats())
             }
             let fds: List<int> = socks.Fds()
+            if (sanOn) { Sanitizer.AddFds(fds) }
             let wfds: List<int> = socks.WriteFds()
+            if (sanOn) { Sanitizer.AddWriteFds(wfds) }
             var lfd: int = -1
             if (!linkLost) { lfd = link.Fd() }
             if (lfd >= 0) { fds.Add(lfd) }
@@ -371,13 +409,14 @@ public class Program {
             var waitMs: int = 5
             if (link.Kind == "pcap") { waitMs = 1 }
             if (linkLost) { waitMs = 50 }
-            if (socks.Busy()) { waitMs = 0 }
+            if (socks.Busy() || (sanOn && Sanitizer.Busy())) { waitMs = 0 }
             HostSock.Wait(fds, wfds, waitMs)
         }
 
         // ── Arrêt ──
         Log.Info("arrêt demandé")
         socks.Stop()
+        if (sanOn) { Sanitizer.Stop() }
         if (cfg.Mode == "dhcp" && !linkLost) { Net.DhcpRelease() }
         let until: int = Clock.NowMs() + 300
         while (Clock.NowMs() < until) {

@@ -1,0 +1,189 @@
+namespace Amalgame.Bridge
+
+// ── Pseudonymisation des requêtes d'IA (optionnelle) ──────────────
+//
+//   Claude Code ──HTTP──► 127.0.0.1:8088 ──► données sensibles remplacées
+//        ──► TLS ──► lwIP ──► interface désignée ──► fournisseur d'IA
+//   réponse (JSON ou flux SSE) ──► valeurs réelles remises ──► Claude Code
+//
+// Le moteur (détection, table de correspondance, JSON, SSE, TLS, HTTP)
+// est en C (src/native/san_*.c) : les corps de requête font plusieurs
+// centaines de Ko. Cette classe ne fait que le configurer, le piloter
+// depuis la boucle principale et relayer son journal.
+//
+// Désactivé par défaut : sans « sanitizer = on », aucun de ces chemins
+// n'est emprunté et le bridge se comporte exactement comme avant.
+
+@c {
+    #include "san_core.h"
+    #include "san_proxy.h"
+    #include "san_tls.h"
+}
+
+public class SanitizerConfig {
+    public Enabled:    bool
+    public ListenHost: string
+    public ListenPort: int
+    public Upstream:   string     // https://api.anthropic.com
+    public Rules:      string     // fichier de règles ("" = aucun)
+    public Detect:     string     // "ip, email, secret" | "none"
+    public Strict:     bool       // secret détecté → requête refusée
+    public TlsVerify:  bool
+    public CaFile:     string
+    public Audit:      string     // journal d'audit des correspondances
+    public MaxBodyMb:  int
+
+    public SanitizerConfig() {
+        this.Enabled    = false
+        this.ListenHost = "127.0.0.1"
+        this.ListenPort = 8088
+        this.Upstream   = "https://api.anthropic.com"
+        this.Rules      = ""
+        this.Detect     = "ip, email, secret"
+        this.Strict     = false
+        this.TlsVerify  = true
+        this.CaFile     = ""
+        this.Audit      = ""
+        this.MaxBodyMb  = 64
+    }
+
+    // -1 si la liste contient un détecteur inconnu.
+    public int DetectFlags() {
+        let v: string = String.ToLower(String.Trim(this.Detect))
+        if (v == "none" || v == "aucun" || v == "") { return 0 }
+        var flags: int = 0
+        let parts: List<string> = String.Split(v, ",")
+        for i in 0..parts.Count() {
+            let p: string = String.Trim(parts.Get(i))
+            if (p == "ip") {
+                flags = flags | 1
+            } else if (p == "email" || p == "e-mail") {
+                flags = flags | 2
+            } else if (p == "secret" || p == "secrets") {
+                flags = flags | 4
+            } else if (p != "") {
+                return -1
+            }
+        }
+        return flags
+    }
+}
+
+public class Sanitizer {
+    public Sanitizer() {}
+
+    public static bool Start(SanitizerConfig c) {
+        let host: string = c.ListenHost
+        let port: int = c.ListenPort
+        let upstream: string = c.Upstream
+        let rules: string = c.Rules
+        let detect: int = c.DetectFlags()
+        let strict: bool = c.Strict
+        let verify: bool = c.TlsVerify
+        let ca: string = c.CaFile
+        let audit: string = c.Audit
+        let maxMb: int = c.MaxBodyMb
+        var ok: bool = false
+        var err: string = ""
+        @c {
+            san_config sc;
+            memset(&sc, 0, sizeof sc);
+            sc.listen_host = host;
+            sc.listen_port = (int) port;
+            sc.upstream = upstream;
+            sc.rules = rules;
+            sc.detect = (int) detect;
+            sc.strict = strict ? 1 : 0;
+            sc.tls_verify = verify ? 1 : 0;
+            sc.ca_file = ca;
+            sc.audit_path = audit;
+            sc.max_body_mb = (int) maxMb;
+            char e[600] = "";
+            ok = san_proxy_start(&sc, e, sizeof e) == 0;
+            if (!ok) {
+                char* m = (char*) GC_MALLOC_ATOMIC(strlen(e) + 1);
+                strcpy(m, e);
+                err = m;
+            }
+        }
+        Sanitizer.DrainLog()
+        if (!ok) { Log.Error("pseudonymisation IA : " + err) }
+        return ok
+    }
+
+    public static void Poll(int now) {
+        @c { san_proxy_poll((int64_t) now); }
+        Sanitizer.DrainLog()
+    }
+
+    // Vrai s'il reste du travail immédiat (la boucle ne doit pas dormir).
+    public static bool Busy() {
+        @c { return san_proxy_busy() != 0; }
+    }
+
+    public static void AddFds(List<int> fds) {
+        @c {
+            int64_t b[80];
+            int n = san_proxy_fds(b, 80);
+            for (int i = 0; i < n; i++) AmalgameList_add(fds, (void*)(intptr_t) b[i]);
+        }
+    }
+
+    public static void AddWriteFds(List<int> fds) {
+        @c {
+            int64_t b[80];
+            int n = san_proxy_wfds(b, 80);
+            for (int i = 0; i < n; i++) AmalgameList_add(fds, (void*)(intptr_t) b[i]);
+        }
+    }
+
+    public static int Sessions() {
+        @c { return (i64) san_proxy_sessions(); }
+    }
+
+    public static void Stop() {
+        @c { san_proxy_stop(); }
+        Sanitizer.DrainLog()
+    }
+
+    // Auto-test : faux fournisseur sur la pile lwIP.
+    public static bool StartMock(int port) {
+        @c { return san_mock_start((int) port) == 0; }
+    }
+
+    // Diagnostic TLS par les sockets de l'hôte (hors pile lwIP).
+    public static string Probe(string host) {
+        @c {
+            char* r = san_tls_probe(host, 443, "/");
+            if (!r) return "échec";
+            char* m = (char*) GC_MALLOC_ATOMIC(strlen(r) + 1);
+            strcpy(m, r);
+            free(r);
+            return m;
+        }
+    }
+
+    private static void DrainLog() {
+        var spins: int = 0
+        while (spins < 512) {
+            spins = spins + 1
+            var lvl: int = -1
+            var msg: string = ""
+            @c {
+                char b[1100];
+                int l = san_proxy_log_next(b, sizeof b);
+                lvl = l;
+                if (l >= 0) {
+                    char* m = (char*) GC_MALLOC_ATOMIC(strlen(b) + 1);
+                    strcpy(m, b);
+                    msg = m;
+                }
+            }
+            if (lvl < 0) { break }
+            if (lvl == 0) { Log.Debug(msg) }
+            if (lvl == 1) { Log.Info(msg) }
+            if (lvl == 2) { Log.Warn(msg) }
+            if (lvl >= 3) { Log.Error(msg) }
+        }
+    }
+}

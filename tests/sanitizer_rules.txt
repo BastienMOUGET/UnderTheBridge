@@ -1,0 +1,5 @@
+# Dictionnaire de test (tests/sanitizer_e2e.py)
+# Un terme par ligne ; « terme => remplacement » pour choisir le substitut.
+Acme
+Projet Hermes => Projet P1
+Dupont

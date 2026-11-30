@@ -15,6 +15,7 @@ public class BridgeConfig {
     public Hostname:    string
     public DhcpClientId: string    // "auto" | "none" | texte libre
     public Socks:       SocksConfig
+    public Sanitizer:   SanitizerConfig
     public LogLevel:    string
     public LogFile:     string
     public ServiceName: string
@@ -32,6 +33,7 @@ public class BridgeConfig {
         this.Hostname    = "amalgame-bridge"
         this.DhcpClientId = "auto"
         this.Socks       = new SocksConfig()
+        this.Sanitizer   = new SanitizerConfig()
         this.LogLevel    = "info"
         this.LogFile     = ""
         this.ServiceName = "UnderTheBridge"
@@ -109,6 +111,10 @@ public class BridgeConfig {
             }
             return
         }
+        if (String.StartsWith(key, "sanitizer")) {
+            this.SetSanitizer(key, value, where)
+            return
+        }
         if (key == "socks_listen") {
             let colon: int = String.LastIndexOf(value, ":")
             if (colon <= 0) {
@@ -120,6 +126,39 @@ public class BridgeConfig {
             return
         }
         this.Errors.Add("clé inconnue '" + key + "'" + where)
+    }
+
+    // Clés « sanitizer… » : pseudonymisation des requêtes d'IA.
+    private void SetSanitizer(string key, string value, string where) {
+        let z: SanitizerConfig = this.Sanitizer
+        if (key == "sanitizer") { z.Enabled = BridgeConfig.OnOff(value, this.Errors, key + where); return }
+        if (key == "sanitizer_upstream") { z.Upstream = value; return }
+        if (key == "sanitizer_rules") { z.Rules = value; return }
+        if (key == "sanitizer_detect") { z.Detect = value; return }
+        if (key == "sanitizer_strict") { z.Strict = BridgeConfig.OnOff(value, this.Errors, key + where); return }
+        if (key == "sanitizer_tls_verify") { z.TlsVerify = BridgeConfig.OnOff(value, this.Errors, key + where); return }
+        if (key == "sanitizer_ca_file") { z.CaFile = value; return }
+        if (key == "sanitizer_audit") { z.Audit = value; return }
+        if (key == "sanitizer_max_body_mb") { z.MaxBodyMb = String.ToInt(value); return }
+        if (key == "sanitizer_listen") {
+            let colon: int = String.LastIndexOf(value, ":")
+            if (colon <= 0) {
+                this.Errors.Add("sanitizer_listen attendu sous la forme hôte:port" + where)
+                return
+            }
+            z.ListenHost = String.Until(value, colon)
+            z.ListenPort = String.ToInt(String.From(value, colon + 1))
+            return
+        }
+        this.Errors.Add("clé inconnue '" + key + "'" + where)
+    }
+
+    private static bool OnOff(string value, List<string> errors, string what) {
+        let v: string = String.ToLower(value)
+        if (v == "on" || v == "true" || v == "yes" || v == "oui" || v == "1") { return true }
+        if (v == "off" || v == "false" || v == "no" || v == "non" || v == "0") { return false }
+        errors.Add(what + " : on ou off attendu, pas « " + value + " »")
+        return false
     }
 
     // Contrôles de cohérence ; ajoute aux Errors, vrai si utilisable.
@@ -139,6 +178,21 @@ public class BridgeConfig {
         }
         if (this.Socks.ListenHost != "127.0.0.1" && this.Socks.Username == "") {
             this.Errors.Add("SOCKS exposé hors de 127.0.0.1 sans authentification : définir socks_user/socks_password")
+        }
+        let z: SanitizerConfig = this.Sanitizer
+        if (z.Enabled) {
+            // Les clés d'API transitent en clair sur ce port : jamais hors de la machine.
+            if (z.ListenHost != "127.0.0.1") { this.Errors.Add("sanitizer_listen doit écouter sur 127.0.0.1 (les clés d'API y passent en clair)") }
+            if (z.ListenPort <= 0 || z.ListenPort > 65535) { this.Errors.Add("port sanitizer_listen invalide") }
+            if (z.ListenPort == this.Socks.ListenPort && z.ListenHost == this.Socks.ListenHost) {
+                this.Errors.Add("sanitizer_listen et socks_listen utilisent le même port")
+            }
+            if (!String.StartsWith(z.Upstream, "https://") && !String.StartsWith(z.Upstream, "http://")) {
+                this.Errors.Add("sanitizer_upstream doit commencer par https:// (ou http:// pour un serveur de test)")
+            }
+            if (z.DetectFlags() < 0) { this.Errors.Add("sanitizer_detect : valeurs possibles ip, email, secret ou none") }
+            if (z.Rules != "" && !File.Exists(z.Rules)) { this.Errors.Add("sanitizer_rules : fichier introuvable : " + z.Rules) }
+            if (z.MaxBodyMb <= 0 || z.MaxBodyMb > 512) { this.Errors.Add("sanitizer_max_body_mb hors de [1, 512]") }
         }
         return this.Errors.Count() == 0
     }
