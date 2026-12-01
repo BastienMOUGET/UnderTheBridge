@@ -182,6 +182,7 @@ typedef struct {
     char     status_line[128];
     san_sse* ssep;
     int      openai;          /* traduction de format active pour cette session */
+    int      up_tries;        /* tentatives de connexion au fournisseur (réseau d'entreprise instable) */
     san_otr* otr;             /* traducteur de flux OpenAI→Anthropic */
     int64_t  t0, tlast;
     san_stats st;
@@ -215,8 +216,8 @@ static void sess_free(sess* s) {
 
 typedef struct {
     char    hms[16];
-    char    method[8];
-    char    target[160];
+    char    method[16];
+    char    target[256];
     int     ip, email, secret, term, status;
 } mon_event;
 
@@ -239,8 +240,8 @@ static void mon_record(sess* s, int status) {
     localtime_r(&now, &tmv);
 #endif
     strftime(e->hms, sizeof e->hms, "%H:%M:%S", &tmv);
-    snprintf(e->method, sizeof e->method, "%s", s->method);
-    snprintf(e->target, sizeof e->target, "%s", s->target);
+    snprintf(e->method, sizeof e->method, "%.15s", s->method);
+    snprintf(e->target, sizeof e->target, "%.255s", s->target);   /* tronqué pour l'affichage */
     e->ip = s->st.ips; e->email = s->st.emails; e->secret = s->st.secrets; e->term = s->st.terms;
     e->status = status;
 }
@@ -557,11 +558,27 @@ static void start_upstream(sess* s) {
     if (inet_pton(AF_INET, G.host, &lit) == 1) {
         s->tcp = brl_tcp_connect(ntohl(lit.s_addr), G.port);
         if (s->tcp < 0) { fail(s, 502, "connexion vers %s impossible (pile saturée ?)", G.hosthdr); return; }
+        s->tlast = g_now;
         s->state = S_CONNECT;
         return;
     }
     s->dns = brl_dns_query(G.host);
+    s->tlast = g_now;
     s->state = S_DNS;
+}
+
+/* Réessaie la connexion au fournisseur (réseau d'entreprise instable). 1 si un
+ * nouvel essai est lancé, 0 si le quota est épuisé (l'appelant doit échouer). */
+static int upstream_retry(sess* s) {
+    if (s->up_tries >= 5) return 0;
+    s->up_tries++;
+    plog(1, "[ia#%d] connexion à %s : nouvel essai %d/5", s->id, G.hosthdr, s->up_tries);
+    if (s->tcp >= 0) { brl_tcp_release(s->tcp); s->tcp = -1; }
+    if (s->ufd != SP_BAD) { sp_close(s->ufd); s->ufd = SP_BAD; }
+    if (s->dns >= 0) { brl_dns_free(s->dns); s->dns = -1; }
+    s->tlast = g_now;
+    start_upstream(s);
+    return 1;
 }
 
 /* ── Réponse du fournisseur ──────────────────────────── */
@@ -911,7 +928,7 @@ static void sess_step(sess* s) {
             s->dns = -1;
             s->tcp = brl_tcp_connect(ip, G.port);
             if (s->tcp < 0) fail(s, 502, "connexion vers %s impossible (pile saturée ?)", G.hosthdr);
-            else s->state = S_CONNECT;
+            else { s->tlast = g_now; s->state = S_CONNECT; }
         } else if (r < 0 || g_now - s->tlast > 15000) {
             fail(s, 504, "résolution DNS de %s échouée sur l'interface du bridge", G.host);
         }
@@ -942,9 +959,17 @@ static void sess_step(sess* s) {
                 s->state = S_EXCHANGE;
             }
         } else if (st == BRL_TCP_CLOSED) {
+            /* Réseau d'entreprise : la pile lwIP contourne l'agent de steering
+             * (Netskope…), les connexions directes passent de façon intermittente.
+             * On réessaie sur timeout, comme le ferait un vrai client. */
             int e = brl_tcp_error(s->tcp);
-            fail(s, e == BRL_ERR_TIMEOUT ? 504 : 502, "connexion à %s %s", G.hosthdr,
-                 e == BRL_ERR_REFUSED ? "refusée" : e == BRL_ERR_TIMEOUT ? "expirée" : "échouée");
+            if (e == BRL_ERR_TIMEOUT && upstream_retry(s)) return;
+            fail(s, e == BRL_ERR_TIMEOUT ? 504 : 502, "connexion à %s %s (après %d tentative(s))", G.hosthdr,
+                 e == BRL_ERR_REFUSED ? "refusée" : e == BRL_ERR_TIMEOUT ? "expirée" : "échouée", s->up_tries + 1);
+        } else if (g_now - s->tlast > 5000) {
+            /* SYN sans réponse depuis 5 s : on n'attend pas le long timeout lwIP. */
+            if (upstream_retry(s)) return;
+            fail(s, 504, "connexion à %s expirée (après %d tentatives)", G.hosthdr, s->up_tries + 1);
         }
     }
     if (s->state == S_TLS || s->state == S_EXCHANGE) {
