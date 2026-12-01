@@ -6,11 +6,14 @@
 #     un seul service, une seule MAC : aucun risque NAC supplementaire) ;
 #   - redemarre le service.
 #
+# Desactive par defaut : on l'active a la demande, puis -Disable pour revenir.
+# Voir docs\SANITIZER.md pour le mode d'emploi complet.
+#
 # A lancer en administrateur, ou via setup-sanitizer.cmd (auto-elevation) :
-#   powershell -ExecutionPolicy Bypass -File setup-sanitizer.ps1
-#   powershell -ExecutionPolicy Bypass -File setup-sanitizer.ps1 -Upstream https://api.anthropic.com
-#   powershell -ExecutionPolicy Bypass -File setup-sanitizer.ps1 -Strict
-#   powershell -ExecutionPolicy Bypass -File setup-sanitizer.ps1 -Disable
+#   setup-sanitizer.ps1                                             # Claude pseudonymise (defaut)
+#   setup-sanitizer.ps1 -Format openai -Upstream http://127.0.0.1:11434   # modele local (Ollama)
+#   setup-sanitizer.ps1 -Strict                                     # bloque si secret detecte
+#   setup-sanitizer.ps1 -Disable                                    # retour a l'etat par defaut (eteint)
 #
 # Keep this file ASCII: Windows PowerShell 5.1 reads BOM-less scripts as ANSI.
 param(
@@ -55,14 +58,14 @@ Stop-Service $Name -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 800
 
 # -- Mise a jour de l'exe + DLL (OpenSSL : libssl / libcrypto) --
-if (-not $Disable) {
-    Copy-Item -Force "$src\bridge.exe" $dest
-    Get-ChildItem $src -Filter *.dll | Copy-Item -Destination $dest -Force
-    Get-ChildItem $dest -File | ForEach-Object {
-        Remove-Item -LiteralPath $_.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue
-    }
-    Log "bridge.exe et DLL mis a jour dans $dest"
+# Toujours : le binaire est le meme quel que soit on/off (pilote par la config).
+# Ainsi -Disable installe aussi le dernier build et le met simplement en veille.
+Copy-Item -Force "$src\bridge.exe" $dest
+Get-ChildItem $src -Filter *.dll | Copy-Item -Destination $dest -Force
+Get-ChildItem $dest -File | ForEach-Object {
+    Remove-Item -LiteralPath $_.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue
 }
+Log "bridge.exe et DLL mis a jour dans $dest"
 
 # -- Edition idempotente de la config --
 Copy-Item -Force $conf "$conf.bak"
