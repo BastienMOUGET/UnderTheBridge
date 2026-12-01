@@ -87,6 +87,19 @@ dossier — ta session Claude Code habituelle n'est pas touchée.
   tâches simples, lent et imparfait pour l'agentique lourde. Pour ça, Claude
   reste bien au-dessus.
 
+## Tableau de bord (moniteur)
+
+Quand le sanitizer tourne, il sert une page web **en lecture seule** sur son
+propre port, sous un chemin réservé :
+
+> **http://127.0.0.1:8088/__sanitizer**
+
+Elle montre en direct (rafraîchie toutes les 1,5 s) : les compteurs globaux,
+le flux des requêtes récentes (ce qui a été remplacé, le statut) et la table
+de correspondance **substitut → vraie valeur** (les secrets restent masqués).
+Strictement local (127.0.0.1), jamais relayée au fournisseur. À ouvrir dans un
+navigateur pour « voir ce qui passe ».
+
 ## Détection et dictionnaire
 
 - `sanitizer_detect` : `ip, email, secret` (défaut) ou `none`.
