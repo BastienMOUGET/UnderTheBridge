@@ -247,6 +247,37 @@ const char* san_kind_name(int kind) {
     }
 }
 
+/* Table de correspondance en JSON pour le tableau de bord local. Les termes
+ * du dictionnaire (réel = le terme) ne sont pas listés ; seules les valeurs
+ * détectées (ip, email, secret, variantes). Les secrets ne montrent jamais
+ * la valeur réelle en clair (aperçu masqué), même en local. */
+static void jstr2(sbuf* out, const char* s, size_t n) { sb_putc(out, '"'); json_escape_into(out, s, n); sb_putc(out, '"'); }
+
+void san_core_dump_mappings(sbuf* out) {
+    sb_putc(out, '[');
+    int n = 0;
+    for (int i = 0; i < g_nent; i++) {
+        entry* e = &g_ent[i];
+        if (e->kind == SAN_K_TERM) continue;          /* substitut fixe du dico */
+        if (n++) sb_putc(out, ',');
+        sb_puts(out, "{\"kind\":\"");
+        sb_puts(out, san_kind_name(e->kind));
+        sb_puts(out, "\",\"fake\":");
+        jstr2(out, e->fake, e->fl);
+        sb_puts(out, ",\"real\":");
+        if (e->kind == SAN_K_SECRET) {
+            char m[48];
+            unsigned char c0 = (unsigned char) e->real[0];
+            snprintf(m, sizeof m, "%c... (%u car. masques)", (c0 >= 0x20 && c0 < 0x7f) ? c0 : '?', (unsigned) e->rl);
+            jstr2(out, m, strlen(m));
+        } else {
+            jstr2(out, e->real, e->rl);
+        }
+        sb_putc(out, '}');
+    }
+    sb_putc(out, ']');
+}
+
 void san_core_init(int detect_flags) {
     for (int i = 0; i < g_nent; i++) { free(g_ent[i].real); free(g_ent[i].fake); }
     free(g_ent);

@@ -63,6 +63,9 @@ int         san_core_load_rules(const char* path, char* err, int errlen);
 int         san_core_term_count(void);
 int         san_core_mapping_count(void);
 const char* san_kind_name(int kind);
+/* Table de correspondance détectée (ip/email/secret…) en JSON, pour le
+ * tableau de bord local. Secrets masqués. */
+void        san_core_dump_mappings(sbuf* out);
 
 /* ── Transformations ────────────────────────────────── */
 /* Corps JSON sortant : toutes les chaînes (hors clés et champs exemptés :

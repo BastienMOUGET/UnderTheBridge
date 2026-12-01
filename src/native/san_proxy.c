@@ -211,6 +211,109 @@ static void sess_free(sess* s) {
     s->ufd = SP_BAD;
 }
 
+/* ── Moniteur (tableau de bord local) ────────────────── */
+
+typedef struct {
+    char    hms[16];
+    char    method[8];
+    char    target[160];
+    int     ip, email, secret, term, status;
+} mon_event;
+
+#define MON_MAX 60
+static mon_event g_mon[MON_MAX];
+static int g_mon_head, g_mon_count;
+static struct { long long requests, ip, email, secret, term; } g_tot;
+
+static void mon_record(sess* s, int status) {
+    g_tot.requests++;
+    g_tot.ip += s->st.ips; g_tot.email += s->st.emails; g_tot.secret += s->st.secrets; g_tot.term += s->st.terms;
+    int slot = (g_mon_head + g_mon_count) % MON_MAX;
+    if (g_mon_count == MON_MAX) g_mon_head = (g_mon_head + 1) % MON_MAX; else g_mon_count++;
+    mon_event* e = &g_mon[slot];
+    time_t now = time(NULL);
+    struct tm tmv;
+#ifdef _WIN32
+    localtime_s(&tmv, &now);
+#else
+    localtime_r(&now, &tmv);
+#endif
+    strftime(e->hms, sizeof e->hms, "%H:%M:%S", &tmv);
+    snprintf(e->method, sizeof e->method, "%s", s->method);
+    snprintf(e->target, sizeof e->target, "%s", s->target);
+    e->ip = s->st.ips; e->email = s->st.emails; e->secret = s->st.secrets; e->term = s->st.terms;
+    e->status = status;
+}
+
+static void pjstr(sbuf* o, const char* s) { sb_putc(o, '"'); json_escape_into(o, s, strlen(s)); sb_putc(o, '"'); }
+
+static void mon_feed(sbuf* out) {
+    sb_printf(out, "{\"upstream\":\"%s://%s%s\",\"format\":\"%s\",\"local\":%s,\"strict\":%s,\"terms\":%d,",
+              G.https ? "https" : "http", G.hosthdr, G.base, G.format ? "openai" : "anthropic",
+              G.local ? "true" : "false", G.strict ? "true" : "false", san_core_term_count());
+    sb_printf(out, "\"totals\":{\"requests\":%lld,\"ip\":%lld,\"email\":%lld,\"secret\":%lld,\"term\":%lld},",
+              g_tot.requests, g_tot.ip, g_tot.email, g_tot.secret, g_tot.term);
+    sb_puts(out, "\"events\":[");
+    for (int k = 0; k < g_mon_count; k++) {
+        int idx = (g_mon_head + g_mon_count - 1 - k) % MON_MAX;   /* plus récent d'abord */
+        mon_event* e = &g_mon[idx];
+        if (k) sb_putc(out, ',');
+        sb_puts(out, "{\"hms\":"); pjstr(out, e->hms);
+        sb_puts(out, ",\"method\":"); pjstr(out, e->method);
+        sb_puts(out, ",\"target\":"); pjstr(out, e->target);
+        sb_printf(out, ",\"ip\":%d,\"email\":%d,\"secret\":%d,\"term\":%d,\"status\":%d}",
+                  e->ip, e->email, e->secret, e->term, e->status);
+    }
+    sb_puts(out, "],\"mappings\":");
+    san_core_dump_mappings(out);
+    sb_putc(out, '}');
+}
+
+static const char* MONITOR_HTML =
+"<!doctype html><html lang=fr><head><meta charset=utf-8>"
+"<title>UnderTheBridge - sanitizer</title><meta name=viewport content=\"width=device-width,initial-scale=1\"><style>"
+"body{font:14px system-ui,Segoe UI,sans-serif;background:#0f1115;color:#d7dae0;margin:0;padding:20px}"
+"h1{font-size:18px;margin:0 0 2px}h3{margin:22px 0 8px;font-size:14px}.sub{color:#8a93a3;font-size:12px}"
+".cards{display:flex;gap:10px;flex-wrap:wrap;margin:14px 0}"
+".card{background:#1a1e26;border:1px solid #2a2f3a;border-radius:10px;padding:10px 16px;min-width:84px}"
+".card .n{font-size:22px;font-weight:600}.card .l{color:#8a93a3;font-size:12px}"
+"table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:6px 10px;border-bottom:1px solid #222733;font-size:13px;vertical-align:top}"
+"th{color:#8a93a3;font-weight:500}.pill{display:inline-block;padding:1px 7px;border-radius:999px;font-size:12px;background:#222a36;margin-right:4px}"
+".ip{color:#7fd1ff}.email{color:#ffd479}.secret{color:#ff8a8a}.term{color:#b0a0ff}"
+"code{background:#222733;padding:1px 5px;border-radius:4px;font-size:12px}"
+"</style></head><body><h1>UnderTheBridge - moniteur du sanitizer</h1>"
+"<div class=sub id=up>...</div><div class=cards id=cards></div>"
+"<h3>Requetes recentes</h3><table><thead><tr><th>heure</th><th>requete</th><th>remplaces</th><th>statut</th></tr></thead><tbody id=ev></tbody></table>"
+"<h3>Table de correspondance <span class=sub>(ce que le fournisseur a vu, puis la vraie valeur ; secrets masques ; local uniquement)</span></h3>"
+"<table><thead><tr><th>type</th><th>substitut</th><th>valeur reelle</th></tr></thead><tbody id=map></tbody></table>"
+"<script>"
+"function e(s){return (s+'').replace(/[&<>]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;'}[c]})}"
+"function pills(x){var r='';if(x.ip)r+='<span class=\"pill ip\">'+x.ip+' IP</span>';if(x.email)r+='<span class=\"pill email\">'+x.email+' mail</span>';"
+"if(x.secret)r+='<span class=\"pill secret\">'+x.secret+' secret</span>';if(x.term)r+='<span class=\"pill term\">'+x.term+' terme</span>';return r||'-'}"
+"async function tick(){var r;try{r=await (await fetch('/__sanitizer/feed',{cache:'no-store'})).json()}catch(x){return}"
+"document.getElementById('up').innerHTML='Fournisseur: <code>'+e(r.upstream)+'</code> - format '+e(r.format)+(r.local?' (local)':'')+(r.strict?' - <b>strict</b>':'')+' - '+r.terms+' terme(s) au dico';"
+"var t=r.totals,C=[['requetes',t.requests,''],['IP',t.ip,'ip'],['e-mails',t.email,'email'],['secrets',t.secret,'secret'],['termes',t.term,'term']];"
+"document.getElementById('cards').innerHTML=C.map(function(c){return '<div class=card><div class=\"n '+c[2]+'\">'+c[1]+'</div><div class=l>'+c[0]+'</div></div>'}).join('');"
+"document.getElementById('ev').innerHTML=(r.events||[]).map(function(x){return '<tr><td>'+e(x.hms)+'</td><td>'+e(x.method)+' <code>'+e(x.target)+'</code></td><td>'+pills(x)+'</td><td>'+x.status+'</td></tr>'}).join('')||'<tr><td colspan=4 class=sub>aucune requete</td></tr>';"
+"document.getElementById('map').innerHTML=(r.mappings||[]).map(function(m){return '<tr><td class='+m.kind+'>'+m.kind+'</td><td><code>'+e(m.fake)+'</code></td><td>'+e(m.real)+'</td></tr>'}).join('')||'<tr><td colspan=3 class=sub>aucune correspondance</td></tr>';}"
+"tick();setInterval(tick,1500);"
+"</script></body></html>";
+
+static void serve_monitor(sess* s) {
+    sbuf body; sb_init(&body);
+    const char* ctype;
+    if (strncmp(s->target, "/__sanitizer/feed", 17) == 0) { mon_feed(&body); ctype = "application/json"; }
+    else { sb_puts(&body, MONITOR_HTML); ctype = "text/html; charset=utf-8"; }
+    sbuf h; sb_init(&h);
+    sb_printf(&h, "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nCache-Control: no-store\r\n"
+                  "X-UnderTheBridge: monitor\r\nContent-Length: %u\r\nConnection: close\r\n\r\n", ctype, (unsigned) body.n);
+    q_put(&s->out, h.p, h.n);
+    q_put(&s->out, body.p, body.n);
+    sb_free(&h);
+    sb_free(&body);
+    s->state = S_FLUSH;
+}
+
 static const char* err_type(int status) {
     switch (status) {
         case 400: case 411: case 413: case 431: return "invalid_request_error";
@@ -243,6 +346,7 @@ static void fail(sess* s, int status, const char* fmt, ...) {
     vsnprintf(msg, sizeof msg, fmt, ap);
     va_end(ap);
     plog(status >= 500 ? 2 : 1, "[ia#%d] %s %s → %d : %s", s->id, s->method, s->target, status, msg);
+    mon_record(s, status);
     up_release(s);
     if (s->head_sent) { s->state = S_FLUSH; return; }   /* flux déjà commencé : on coupe */
     sbuf body; sb_init(&body);
@@ -333,6 +437,9 @@ static void on_request_head(sess* s) {
     if (tl >= sizeof s->target) tl = sizeof s->target - 1;
     memcpy(s->target, t, tl);
     s->target[tl] = 0;
+
+    /* Tableau de bord local : servi ici, jamais relayé au fournisseur. */
+    if (strcmp(s->method, "GET") == 0 && strncmp(s->target, "/__sanitizer", 12) == 0) { serve_monitor(s); return; }
 
     int chunked = 0, has_len = 0, expect100 = 0;
     long long clen = 0;
@@ -504,6 +611,7 @@ static void finish_response(sess* s) {
     plog(1, "[ia#%d] %s %s → %d%s en %lld,%01lld s (%u octets envoyés ; remplacés : %d terme(s), %d IP, %d e-mail(s), %d secret(s))",
          s->id, s->method, s->target, s->status, s->sse ? " (flux)" : "", (long long) (ms / 1000), (long long) ((ms % 1000) / 100),
          (unsigned) s->sent_bytes, s->st.terms, s->st.ips, s->st.emails, s->st.secrets);
+    mon_record(s, s->status);
     up_release(s);
     s->state = S_FLUSH;
 }
@@ -860,6 +968,7 @@ static void sess_step(sess* s) {
 
 int san_proxy_start(const san_config* c, char* err, int errlen) {
     memset(&G, 0, sizeof G);
+    memset(g_mon, 0, sizeof g_mon); g_mon_head = g_mon_count = 0; memset(&g_tot, 0, sizeof g_tot);
     G.lfd = SP_BAD;
     for (int i = 0; i < SP_MAX; i++) { memset(&g_s[i], 0, sizeof g_s[i]); g_s[i].fd = SP_BAD; g_s[i].tcp = g_s[i].dns = -1; }
     if (parse_upstream(c->upstream, err, errlen) != 0) return -1;
