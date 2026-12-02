@@ -36,7 +36,10 @@ Copy-Item dist\bridge.exe $stage
 Get-ChildItem dist -Filter *.dll | Copy-Item -Destination $stage
 Copy-Item bridge.conf.example $stage
 Copy-Item install.ps1, chrome-bridge.cmd $stage
+Copy-Item setup-sanitizer.ps1, setup-sanitizer.cmd $stage
 Copy-Item packaging\install.cmd, packaging\uninstall.cmd, packaging\LISEZMOI.txt $stage
+New-Item -ItemType Directory -Force (Join-Path $stage "docs") | Out-Null
+Copy-Item docs\SANITIZER.md (Join-Path $stage "docs")
 Copy-Item licenses\* (Join-Path $stage "licenses")
 Copy-Item LICENSE (Join-Path $stage "licenses\UnderTheBridge-LICENSE.txt")
 Copy-Item NOTICE (Join-Path $stage "licenses\UnderTheBridge-NOTICE.txt")
