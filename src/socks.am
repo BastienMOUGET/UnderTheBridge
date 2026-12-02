@@ -212,7 +212,9 @@ public class SocksServer {
     public bool Start() {
         this.ListenFd = HostSock.ListenTcp(this.Config.ListenHost, this.Config.ListenPort)
         if (this.ListenFd < 0) {
-            Log.Error("SOCKS5 : impossible d'écouter sur " + this.Config.ListenHost + ":" + String.FromInt(this.Config.ListenPort))
+            // Échec silencieux (debug) : l'appelant réessaie et journalise, pour ne
+            // pas inonder le journal quand le port est temporairement occupé.
+            Log.Debug("SOCKS5 : écoute sur " + this.Config.ListenHost + ":" + String.FromInt(this.Config.ListenPort) + " impossible (port occupé ?)")
             return false
         }
         var auth: string = "sans authentification"

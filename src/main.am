@@ -256,8 +256,27 @@ public class Program {
         }
 
         // ── Point de montage ──
+        // Le port SOCKS peut être temporairement occupé (autre process, ou une
+        // instance précédente pas encore libérée au redémarrage). On réessaie au
+        // lieu de quitter en erreur — sinon le service boucle en échec au boot.
         let socks = new SocksServer(cfg.Socks)
-        if (!socks.Start()) { return 1 }
+        var sockStart: int = Clock.NowMs()
+        var lastSockLog: int = -60000
+        while (!socks.Start()) {
+            if (Service.ShouldStop()) { return 0 }
+            let swNow: int = Clock.NowMs()
+            if (swNow - lastSockLog >= 30000) {
+                Log.Warn("port " + cfg.Socks.ListenHost + ":" + String.FromInt(cfg.Socks.ListenPort)
+                    + " occupé (autre process, ou instance précédente ?) : nouvel essai toutes les 3 s")
+                lastSockLog = swNow
+            }
+            link.Pump(64)      // garder la pile réseau vivante pendant l'attente
+            Net.Poll()
+            Service.Sleep(3000)
+        }
+        if (Clock.NowMs() - sockStart > 1000) {
+            Log.Info("port SOCKS disponible après " + String.FromInt((Clock.NowMs() - sockStart) / 1000) + " s")
+        }
         let sanOn: bool = cfg.Sanitizer.Enabled
         if (sanOn && !Sanitizer.Start(cfg.Sanitizer)) {
             socks.Stop()
